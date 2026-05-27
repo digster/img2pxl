@@ -108,7 +108,12 @@ ever sees `RGB` or `RGBA` images.
 Each exporter in `io/exporters/` exposes a single `write(image, path,
 options)` function and is independently importable. Adding a new format is
 "create one file, register it in the export dialog's options list" — no
-other file changes are required.
+other file changes are required. The native Aseprite writer
+(`io/exporters/aseprite.py`) is the most format-heavy example: it builds a
+1.3+ `.aseprite` document with a 128-byte header, single frame, layer
+chunk, embedded new-palette chunk, and zlib-compressed RGBA cel, all in
+little-endian byte order (in contrast to the big-endian `.ase` palette
+file from the sibling `palette.py`).
 
 ## Project / tooling conventions
 

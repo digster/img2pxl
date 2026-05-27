@@ -6,15 +6,16 @@ inspect the bytes (.ase, SVG) to confirm structural correctness.
 
 from __future__ import annotations
 
+import struct
+import zlib
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from img2pxl.core.palettes import load_palette_file
-from img2pxl.io.exporters import gif, palette, png, svg
+from img2pxl.io.exporters import aseprite, gif, palette, png, svg
 from img2pxl.io.loader import load_image
-
 
 # ----- Loader -----------------------------------------------------------------
 
@@ -145,3 +146,149 @@ def test_ase_has_correct_signature_and_block_count(tmp_path: Path, solid_red_16)
     assert data[4:8] == b"\x00\x01\x00\x00"
     # solid_red_16 has exactly one unique color -> block count == 1.
     assert int.from_bytes(data[8:12], "big") == 1
+
+
+# ----- Aseprite (.aseprite) ---------------------------------------------------
+#
+# All assertions are on raw bytes — we do not take a dependency on a third-
+# party Aseprite reader. The format is little-endian throughout (unlike the
+# big-endian .ase tests above), so we use struct with "<".
+
+
+def _walk_aseprite_chunks(data: bytes) -> list[tuple[int, bytes]]:
+    """Return ``[(chunk_type, body_bytes), ...]`` for the first frame.
+
+    Body bytes exclude the 6-byte chunk header (4-byte size + 2-byte type),
+    matching how the writer's ``_wrap_chunk`` slices things.
+    """
+    # File header is exactly 128 bytes; frame header is 16 bytes.
+    frame_start = 128
+    new_chunk_count = struct.unpack_from("<I", data, frame_start + 12)[0]
+    chunks: list[tuple[int, bytes]] = []
+    cursor = frame_start + 16
+    for _ in range(new_chunk_count):
+        chunk_size, chunk_type = struct.unpack_from("<IH", data, cursor)
+        body = data[cursor + 6 : cursor + chunk_size]
+        chunks.append((chunk_type, body))
+        cursor += chunk_size
+    return chunks
+
+
+def test_aseprite_header_magic_and_dimensions(tmp_path: Path, checker_8):
+    out = tmp_path / "x.aseprite"
+    aseprite.write(checker_8, out)
+    data = out.read_bytes()
+    # File size DWORD at offset 0 must match the file's actual length —
+    # this proves the post-build backfill happened.
+    assert struct.unpack_from("<I", data, 0)[0] == len(data)
+    assert struct.unpack_from("<H", data, 4)[0] == 0xA5E0   # magic
+    assert struct.unpack_from("<H", data, 6)[0] == 1        # frames
+    assert struct.unpack_from("<H", data, 8)[0] == 8        # width
+    assert struct.unpack_from("<H", data, 10)[0] == 8       # height
+    assert struct.unpack_from("<H", data, 12)[0] == 32      # color depth (RGBA)
+
+
+def test_aseprite_frame_magic_and_chunk_count(tmp_path: Path, checker_8):
+    out = tmp_path / "x.aseprite"
+    aseprite.write(checker_8, out)
+    data = out.read_bytes()
+    assert struct.unpack_from("<H", data, 128 + 4)[0] == 0xF1FA  # frame magic
+    # 3 chunks: new palette + layer + cel.
+    assert struct.unpack_from("<I", data, 128 + 12)[0] == 3
+
+
+def test_aseprite_palette_chunk_lists_unique_colors(tmp_path: Path, solid_red_16):
+    out = tmp_path / "x.aseprite"
+    aseprite.write(solid_red_16, out)
+    chunks = _walk_aseprite_chunks(out.read_bytes())
+    palette_body = next(body for typ, body in chunks if typ == 0x2019)
+    new_size = struct.unpack_from("<I", palette_body, 0)[0]
+    first = struct.unpack_from("<I", palette_body, 4)[0]
+    last = struct.unpack_from("<I", palette_body, 8)[0]
+    assert (new_size, first, last) == (1, 0, 0)
+    # First palette entry sits after 20 bytes (size + first + last + 8 reserved).
+    # Each entry is flags WORD (2) + RGBA (4) = 6 bytes.
+    entry_flags = struct.unpack_from("<H", palette_body, 20)[0]
+    r, g, b, a = struct.unpack_from("<BBBB", palette_body, 22)
+    assert entry_flags == 0
+    assert (r, g, b, a) == (200, 30, 30, 255)
+
+
+def test_aseprite_cel_roundtrip_pixels(tmp_path: Path, gradient_32):
+    """The load-bearing test: decompress the cel and compare to the source."""
+    out = tmp_path / "x.aseprite"
+    aseprite.write(gradient_32, out)
+    chunks = _walk_aseprite_chunks(out.read_bytes())
+    cel_body = next(body for typ, body in chunks if typ == 0x2005)
+    # Cel header (before compressed data) is 20 bytes for the 1.3+ layout:
+    # WORD layer_idx, SHORT x, SHORT y, BYTE opacity, WORD cel_type,
+    # SHORT z_index, 5 reserved bytes, WORD width, WORD height.
+    width = struct.unpack_from("<H", cel_body, 16)[0]
+    height = struct.unpack_from("<H", cel_body, 18)[0]
+    assert (width, height) == gradient_32.size
+    decompressed = zlib.decompress(cel_body[20:])
+    pixels = np.frombuffer(decompressed, dtype=np.uint8).reshape(height, width, 4)
+    expected = np.asarray(gradient_32.convert("RGBA"), dtype=np.uint8)
+    assert np.array_equal(pixels, expected)
+
+
+def test_aseprite_alpha_survives_roundtrip(tmp_path: Path, with_alpha_16):
+    out = tmp_path / "x.aseprite"
+    aseprite.write(with_alpha_16, out)
+    chunks = _walk_aseprite_chunks(out.read_bytes())
+    cel_body = next(body for typ, body in chunks if typ == 0x2005)
+    decompressed = zlib.decompress(cel_body[20:])
+    pixels = np.frombuffer(decompressed, dtype=np.uint8).reshape(16, 16, 4)
+    # The fixture clears alpha in the top-left 8×8 quadrant.
+    assert (pixels[:8, :8, 3] == 0).all()
+    assert (pixels[8:, 8:, 3] == 255).all()
+
+
+def test_aseprite_one_pixel_image(tmp_path: Path, single_pixel):
+    out = tmp_path / "x.aseprite"
+    aseprite.write(single_pixel, out)
+    data = out.read_bytes()
+    assert struct.unpack_from("<H", data, 8)[0] == 1   # width
+    assert struct.unpack_from("<H", data, 10)[0] == 1  # height
+    chunks = _walk_aseprite_chunks(data)
+    cel_body = next(body for typ, body in chunks if typ == 0x2005)
+    decompressed = zlib.decompress(cel_body[20:])
+    assert len(decompressed) == 4  # one RGBA pixel
+
+
+def test_aseprite_empty_palette_image(tmp_path: Path):
+    """Fully-transparent input yields an empty palette without underflow."""
+    out = tmp_path / "x.aseprite"
+    empty = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    aseprite.write(empty, out)
+    chunks = _walk_aseprite_chunks(out.read_bytes())
+    palette_body = next(body for typ, body in chunks if typ == 0x2019)
+    new_size = struct.unpack_from("<I", palette_body, 0)[0]
+    last = struct.unpack_from("<I", palette_body, 8)[0]
+    # last_index uses max(N-1, 0) so it stays a valid DWORD when N == 0.
+    assert (new_size, last) == (0, 0)
+    cel_body = next(body for typ, body in chunks if typ == 0x2005)
+    decompressed = zlib.decompress(cel_body[20:])
+    assert len(decompressed) == 4 * 4 * 4  # 4×4 pixels × 4 channels
+
+
+def test_aseprite_large_palette(tmp_path: Path):
+    """0x2019 has no 256-color cap — must not clamp."""
+    # Build a 32×32 RGBA image with 1024 genuinely distinct visible colors
+    # by packing each pixel's linear index into the low 10 bits split across
+    # the RGB channels — each id maps to a unique (r, g, b) triplet.
+    n = 1024
+    ids = np.arange(n, dtype=np.uint32)
+    r = (ids & 0xFF).astype(np.uint8)
+    g = ((ids >> 8) & 0xFF).astype(np.uint8)
+    b = np.zeros(n, dtype=np.uint8)
+    alpha = np.full(n, 255, dtype=np.uint8)
+    rgba = np.stack([r, g, b, alpha], axis=-1).reshape(32, 32, 4)
+    out = tmp_path / "x.aseprite"
+    aseprite.write(Image.fromarray(rgba, mode="RGBA"), out)
+    chunks = _walk_aseprite_chunks(out.read_bytes())
+    palette_body = next(body for typ, body in chunks if typ == 0x2019)
+    new_size = struct.unpack_from("<I", palette_body, 0)[0]
+    last = struct.unpack_from("<I", palette_body, 8)[0]
+    assert new_size == n
+    assert last == n - 1

@@ -33,12 +33,19 @@ script or notebook.
 ### Exports (any combination)
 
 - **PNG** — true-resolution (e.g. 64×64) and/or upscaled with hard edges
+- **Aseprite** — native `.aseprite` document (32-bit RGBA + embedded
+  palette) that opens directly as an editable sprite in Aseprite 1.3+
 - **GIF** — static with baked-in palette, or animated "progressive
   pixelation" showing the conversion in stages
 - **SVG** — one `<rect>` per pixel (with horizontal run-length grouping to
   keep file size sane), resolution-independent
 - **Palette files** — `.gpl` (GIMP / Krita), `.ase` (Adobe Swatch /
   Aseprite), `.hex` (plain text)
+
+The main window exposes **Open** and **Export** as one-click toolbar
+buttons (in addition to the File menu and the Ctrl+O / Ctrl+E shortcuts).
+The Export dialog lets you pick the output folder and tick every format
+you want written in a single pass.
 
 ## Quick start
 
