@@ -25,8 +25,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+import numpy as np
 from PIL import Image
 
 from img2pxl.core.stages import (
@@ -146,6 +147,74 @@ class Pipeline:
             elapsed_ms=elapsed_ms,
             color_count=color_count,
         )
+
+    # ------------------------------------------------------------------
+    # Multi-frame run
+    # ------------------------------------------------------------------
+
+    def run_sequence(
+        self,
+        frames: list[Image.Image],
+        fixed_palette: np.ndarray | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> list[PipelineResult]:
+        """Run the pipeline over every frame, optionally with a frozen palette.
+
+        When ``fixed_palette`` is provided, this temporarily forces
+        ``quantize.method = "palette"`` and ``quantize.params["palette"] =
+        fixed_palette`` for the duration of the call, then restores the
+        previous values via ``try/finally``. The intent is temporal
+        coherence: without a frozen palette, the adaptive quantizer picks
+        a slightly different set of colors per frame, which manifests as
+        flicker. Caller stays in control of which palette gets frozen —
+        see :func:`img2pxl.core.animation.derive_global_palette`.
+
+        ``progress(done, total)`` (if given) fires after each frame, so a
+        progress bar can advance one tick per frame.
+
+        Threading: this method is intentionally synchronous. Callers that
+        need a worker thread should drive ``run_sequence`` from one (see
+        the export-dialog worker in :mod:`img2pxl.gui.widgets.export_dialog`).
+        """
+        if not frames:
+            return []
+
+        # Save the quantize-stage state we may override below. We use
+        # dict(...) to deep-copy the params dict; ``palette`` is the only
+        # mutable value inside it that we care about and it gets fully
+        # replaced rather than mutated, so a shallow copy is enough.
+        saved_params = dict(self.quantize.params)
+        saved_method = self.quantize.params.get("method")
+
+        if fixed_palette is not None:
+            palette_arr = np.asarray(fixed_palette, dtype=np.uint8)
+            if palette_arr.ndim != 2 or palette_arr.shape[1] != 3:
+                raise ValueError(
+                    f"fixed_palette must have shape (N, 3); got {palette_arr.shape}"
+                )
+
+        results: list[PipelineResult] = []
+        total = len(frames)
+        try:
+            if fixed_palette is not None:
+                self.quantize.params["method"] = "palette"
+                self.quantize.params["palette"] = palette_arr
+            for i, frame in enumerate(frames):
+                results.append(self.run(frame))
+                if progress is not None:
+                    progress(i + 1, total)
+        finally:
+            # Restore — even if the loop raised — so the next single-frame
+            # ``run()`` (e.g. from the live-preview worker) sees the
+            # user's original settings.
+            self.quantize.params.clear()
+            self.quantize.params.update(saved_params)
+            # Belt-and-braces: ``saved_params`` already contains the
+            # method key, but make sure it landed correctly even if
+            # ``method`` was missing from the params dict originally.
+            if saved_method is not None:
+                self.quantize.params["method"] = saved_method
+        return results
 
 
 # ---------------------------------------------------------------------------

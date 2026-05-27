@@ -22,6 +22,11 @@ script or notebook.
    - Posterize: bits-per-channel reduction
    - Preset palette snap: NES, GameBoy, PICO-8, CGA, C64, MSX, ZX Spectrum
    - Custom: load any `.gpl` (GIMP) or `.hex` (plain hex list) palette
+   - **Edit in-app**: the palette picker's "Edit…" button opens a modal
+     swatch editor — add / delete / reorder / recolor swatches via
+     `QColorDialog`, duplicate-from-preset to start from any built-in
+     palette, and save your custom palette as `.gpl` / `.hex` / `.ase`
+     for reuse.
 4. **Dither** — Floyd-Steinberg error diffusion or ordered Bayer (2×2 / 4×4 /
    8×8) matrices, applied against the chosen palette.
 5. **Edges** — Sobel edge detection composited as darker pixels for a crisp
@@ -30,13 +35,35 @@ script or notebook.
 7. **Upscale** — nearest-neighbor render at display size with hard pixel
    edges (the "pixel art" appearance most users expect).
 
+### Animation support (animated GIF / APNG inputs)
+
+img2pxl auto-detects animated GIF and APNG inputs. When you open one:
+
+- The preview pane grows a timeline strip — play / pause and a frame
+  scrubber — under the side-by-side views. Live pipeline changes
+  re-render only the currently-selected frame, so dragging a slider
+  stays as responsive as it is on still images.
+- At export time, every frame is run through the pipeline with a
+  **shared global palette** sampled once from across the sequence. This
+  is what prevents the per-frame palette drift that otherwise looks like
+  flicker.
+- The heavy work runs on a dedicated thread with a progress bar — the
+  live-preview worker is untouched, so you can keep scrubbing during the
+  export.
+- Output formats specifically for animated inputs: animated GIF, APNG
+  (preserves anti-aliased edges and partial alpha), and multi-frame
+  `.aseprite`.
+
 ### Exports (any combination)
 
 - **PNG** — true-resolution (e.g. 64×64) and/or upscaled with hard edges
+- **APNG** — animated true-color PNG when the input is animated
 - **Aseprite** — native `.aseprite` document (32-bit RGBA + embedded
-  palette) that opens directly as an editable sprite in Aseprite 1.3+
-- **GIF** — static with baked-in palette, or animated "progressive
-  pixelation" showing the conversion in stages
+  palette) that opens directly as an editable sprite in Aseprite 1.3+.
+  Multi-frame for animated inputs.
+- **GIF** — static with baked-in palette, animated "progressive
+  pixelation" showing the conversion in stages, or animated real frames
+  (sequence pipeline output, looping)
 - **SVG** — one `<rect>` per pixel (with horizontal run-length grouping to
   keep file size sane), resolution-independent
 - **Palette files** — `.gpl` (GIMP / Krita), `.ase` (Adobe Swatch /

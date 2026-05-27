@@ -20,11 +20,13 @@ from PySide6.QtWidgets import (
     QStyle,
 )
 
+from PIL import Image
+
 from img2pxl.gui.controller import Controller
 from img2pxl.gui.widgets.controls_panel import ControlsPanel
 from img2pxl.gui.widgets.export_dialog import ExportDialog, ExportInputs
 from img2pxl.gui.widgets.preview_pane import PreviewPane
-from img2pxl.io.loader import load_image
+from img2pxl.io.loader import load_image, load_image_sequence
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +75,12 @@ class MainWindow(QMainWindow):
         self.controller.result_ready.connect(
             lambda _r: self.export_action.setEnabled(True)
         )
+        # Animation wiring. The preview pane is presentation-only — it
+        # exposes a frame_changed signal that the controller listens to,
+        # and the controller calls back into the preview pane via the
+        # sequence_loaded signal so the timeline shows/hides itself.
+        self.preview.frame_changed.connect(self.controller.set_current_frame)
+        self.controller.sequence_loaded.connect(self.preview.set_timeline)
 
     # ------------------------------------------------------------------
     # Menu actions
@@ -135,7 +143,17 @@ class MainWindow(QMainWindow):
         if not path_str:
             return
         try:
-            image = load_image(path_str)
+            # Detect multi-frame vs single-frame inputs up front so we can
+            # route to the right controller method. Opening the file twice
+            # (once for n_frames probe, once for the real load) is cheap
+            # — Pillow's open() is lazy and doesn't decode pixels.
+            probe = Image.open(path_str)
+            n_frames = getattr(probe, "n_frames", 1)
+            if n_frames > 1:
+                frames = load_image_sequence(path_str)
+            else:
+                frames = None
+                image = load_image(path_str)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Could not open image", str(exc))
             return
@@ -143,9 +161,20 @@ class MainWindow(QMainWindow):
         # Briefly grey out Export while the pipeline processes the new
         # image; it re-enables when controller.result_ready fires.
         self.export_action.setEnabled(False)
-        self.preview.set_original(image)
-        self.controller.load_image(image)
-        self.setWindowTitle(f"img2pxl — {self._source_path.name}")
+
+        if frames is not None:
+            # Animated input: preview shows frame 0, controller exposes
+            # the full sequence to the export dialog later. The preview's
+            # timeline is wired via sequence_loaded.
+            self.preview.set_original(frames[0])
+            self.controller.load_sequence(frames)
+            self.setWindowTitle(
+                f"img2pxl — {self._source_path.name} ({n_frames} frames)"
+            )
+        else:
+            self.preview.set_original(image)
+            self.controller.load_image(image)
+            self.setWindowTitle(f"img2pxl — {self._source_path.name}")
 
     def _on_export(self) -> None:
         result = self.controller.current_result()
@@ -154,11 +183,19 @@ class MainWindow(QMainWindow):
                 self, "Nothing to export", "Open an image first, then try again."
             )
             return
+        # For animated inputs, hand the dialog both the source frames and
+        # a snapshot of the current pipeline params — its worker thread
+        # will rebuild a fresh Pipeline and run the sequence with a
+        # frozen global palette. The snapshot makes that thread-safe
+        # against the live preview worker.
+        source_frames = self.controller.current_frames()
         dlg = ExportDialog(
             ExportInputs(
                 true_resolution=result.true_resolution,
                 display=result.display,
                 source_basename=self._source_path.stem,
+                source_frames=source_frames,
+                pipeline_snapshot=self.controller.pipeline.snapshot(),
             ),
             self,
         )

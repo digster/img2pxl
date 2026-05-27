@@ -1,9 +1,17 @@
 """Native Aseprite (.aseprite) document exporter.
 
-Writes a single-frame, single-layer Aseprite document at 32-bit RGBA color
+Writes a single- or multi-frame Aseprite document at 32-bit RGBA color
 depth with an embedded "new palette" chunk so the file's Swatches panel
 opens pre-populated. The Aseprite spec lives at:
 https://github.com/aseprite/aseprite/blob/main/docs/ase-file-specs.md
+
+Two entry points share one set of chunk-building helpers:
+
+* :func:`write` — single frame (the original; signature preserved for the
+  existing exporter registry contract).
+* :func:`write_animated` — N frames. Emits the palette + layer chunks
+  **only on the first frame** (layers and palettes are document-scoped
+  in Aseprite); subsequent frames carry only a cel chunk each.
 
 Three traps worth remembering when touching this file
 -----------------------------------------------------
@@ -23,11 +31,6 @@ Three traps worth remembering when touching this file
    reserved bytes and no ``z_index``. Dropping ``z_index`` and using 7
    reserved bytes is a one-line change in ``_build_cel_chunk`` if older
    compatibility is ever required.
-
-The writer is intentionally split into small per-chunk helpers because the
-format has three independent backfill points (file size, frame size,
-per-chunk size). Carving along the spec's own seams makes each helper map
-1:1 to a section of the official document.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from __future__ import annotations
 import struct
 import zlib
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 from PIL import Image
@@ -53,64 +57,139 @@ _FRAME_MAGIC = 0xF1FA
 _COLOR_DEPTH_RGBA = 32
 _CEL_TYPE_COMPRESSED_IMAGE = 2
 
+_DEFAULT_FRAME_MS = 100
+
 
 # ---------------------------------------------------------------------------
-# Top-level entry point — kept tiny: it just stitches helpers in spec order.
+# Top-level entry points
 # ---------------------------------------------------------------------------
 
 
 def write(image: Image.Image, path: str | Path, **_: object) -> None:
-    """Write *image* as a single-frame Aseprite document at ``path``."""
-    rgba = image.convert("RGBA")  # spec demands 4 channels at color_depth=32
-    width, height = rgba.size
+    """Write *image* as a single-frame Aseprite document at ``path``.
 
-    palette = _extract_unique_rgba(rgba)
+    Thin wrapper over :func:`write_animated` — kept as a distinct symbol so
+    the existing exporter registry (``writer(image, path, **opts)``) continues
+    to work without special-casing.
+    """
+    write_animated([image], path, frame_ms=_DEFAULT_FRAME_MS)
 
-    # Chunk order does not matter to Aseprite, but palette-before-layer-
-    # before-cel is the convention used by Aseprite's own writer and makes
-    # `hexdump`ing the file easier to follow alongside the spec.
-    chunks = [
-        _build_palette_chunk(palette),
-        _build_layer_chunk("Layer 1"),
-        _build_cel_chunk(rgba, width, height),
-    ]
 
-    frame = _build_frame(chunks)
-    header = _build_header(width, height, num_colors=len(palette))
+def write_animated(
+    frames: Sequence[Image.Image],
+    path: str | Path,
+    frame_ms: int | Sequence[int] = _DEFAULT_FRAME_MS,
+    palette: np.ndarray | None = None,
+) -> None:
+    """Write a multi-frame Aseprite document at ``path``.
 
-    blob = header + frame
+    Parameters
+    ----------
+    frames:
+        Non-empty sequence of Pillow images. All frames must share the
+        same dimensions — Aseprite stores width/height once in the file
+        header, so size-varying inputs would corrupt the cel positioning.
+    frame_ms:
+        Either an ``int`` (same duration for every frame) or a list of
+        ints (one entry per frame). Mismatched list length raises.
+    palette:
+        Optional ``(N, 3) uint8`` or ``(N, 4) uint8`` palette. If given,
+        used verbatim for the on-disk new-palette chunk (alpha defaults
+        to 255 for the RGB-only case). If omitted, we derive a palette
+        by extracting unique RGBA colors from the union of all frames —
+        roughly matching the single-frame writer's behavior generalized
+        across time.
+    """
+    if not frames:
+        raise ValueError("write_animated: frames must be non-empty")
+
+    # Validate frame sizes. Aseprite's header carries one width/height for
+    # the whole document; we honor that rather than silently truncating.
+    rgba_frames = [f.convert("RGBA") for f in frames]
+    width, height = rgba_frames[0].size
+    for i, f in enumerate(rgba_frames[1:], start=1):
+        if f.size != (width, height):
+            raise ValueError(
+                f"write_animated: frame {i} has size {f.size}, "
+                f"expected {(width, height)} (all frames must match)"
+            )
+
+    # Normalize frame durations into a per-frame list.
+    if isinstance(frame_ms, int):
+        durations = [int(frame_ms)] * len(rgba_frames)
+    else:
+        durations = [int(d) for d in frame_ms]
+        if len(durations) != len(rgba_frames):
+            raise ValueError(
+                f"write_animated: frame_ms list has {len(durations)} entries, "
+                f"expected {len(rgba_frames)}"
+            )
+
+    # Build (or accept) the new-palette chunk's color list as (N, 4) uint8.
+    palette_rgba = _normalize_palette_to_rgba(palette, rgba_frames)
+
+    # Build all frame blobs. The first frame carries palette + layer + cel;
+    # subsequent frames carry only their cel (palettes and layers are
+    # document-scoped in Aseprite).
+    frame_blobs: list[bytes] = []
+    for i, (rgba, duration) in enumerate(zip(rgba_frames, durations, strict=True)):
+        chunks: list[bytes] = []
+        if i == 0:
+            chunks.append(_build_palette_chunk(palette_rgba))
+            chunks.append(_build_layer_chunk("Layer 1"))
+        chunks.append(_build_cel_chunk(rgba, width, height))
+        frame_blobs.append(_build_frame(chunks, duration_ms=duration))
+
+    header = _build_header(
+        width, height, num_colors=len(palette_rgba), num_frames=len(rgba_frames)
+    )
+    blob = header + b"".join(frame_blobs)
     blob = _backfill_file_size(blob)
     Path(path).write_bytes(blob)
 
 
 # ---------------------------------------------------------------------------
-# Unique-color extraction
-#
-# We deliberately do NOT import ``palette._extract_palette`` from the sibling
-# module: that helper drops alpha and returns an (N, 3) array, but the
-# Aseprite new-palette chunk wants 4 bytes (R, G, B, A) per entry. Reusing it
-# would either force us to re-stitch an alpha column or to change its public
-# contract — both worse than keeping a small local copy here. The
-# architecture rule "each exporter is independently importable" is also
-# preserved by this duplication.
+# Palette helpers
 # ---------------------------------------------------------------------------
 
 
-def _extract_unique_rgba(image: Image.Image) -> np.ndarray:
-    """Return the image's distinct RGBA colors as an (N, 4) uint8 array.
+def _normalize_palette_to_rgba(
+    palette: np.ndarray | None, rgba_frames: list[Image.Image]
+) -> np.ndarray:
+    """Resolve the caller-supplied palette (or derive one) to ``(N, 4) uint8``."""
+    if palette is None:
+        return _extract_unique_rgba_across(rgba_frames)
+    arr = np.asarray(palette, dtype=np.uint8)
+    if arr.ndim != 2 or arr.shape[1] not in (3, 4):
+        raise ValueError(
+            f"write_animated: palette must have shape (N, 3) or (N, 4); got {arr.shape}"
+        )
+    if arr.shape[1] == 3:
+        # The new-palette chunk wants 4 bytes per entry; assume opaque.
+        alpha = np.full((arr.shape[0], 1), 255, dtype=np.uint8)
+        arr = np.concatenate([arr, alpha], axis=1)
+    return arr
 
-    Fully-transparent pixels are excluded because their RGB carries no
-    meaningful palette information (and Aseprite hides them in Swatches
-    anyway).  First-appearance order is preserved so the most common colors
-    sort to the front — matches what users expect from "auto" palettes.
+
+def _extract_unique_rgba_across(rgba_frames: list[Image.Image]) -> np.ndarray:
+    """Return the union of distinct RGBA colors across all frames.
+
+    Fully-transparent pixels are excluded for the same reason the single-
+    frame extractor drops them — their RGB carries no meaningful palette
+    information and Aseprite hides them in Swatches.
     """
-    rgba = np.asarray(image, dtype=np.uint8).reshape(-1, 4)
-    visible = rgba[rgba[:, 3] > 0]
-    if len(visible) == 0:
+    parts: list[np.ndarray] = []
+    for img in rgba_frames:
+        arr = np.asarray(img, dtype=np.uint8).reshape(-1, 4)
+        visible = arr[arr[:, 3] > 0]
+        if len(visible):
+            parts.append(visible)
+    if not parts:
         return np.zeros((0, 4), dtype=np.uint8)
-    _, idx = np.unique(visible, axis=0, return_index=True)
+    stacked = np.concatenate(parts, axis=0)
+    _, idx = np.unique(stacked, axis=0, return_index=True)
     order = np.sort(idx)
-    return visible[order]
+    return stacked[order]
 
 
 # ---------------------------------------------------------------------------
@@ -118,13 +197,13 @@ def _extract_unique_rgba(image: Image.Image) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _build_header(width: int, height: int, num_colors: int) -> bytes:
+def _build_header(width: int, height: int, num_colors: int, num_frames: int = 1) -> bytes:
     """Build the 128-byte file header. ``file_size`` is left as 0 for the
     caller to backfill after the rest of the file is assembled."""
     buf = bytearray()
     buf += struct.pack("<I", 0)                    # 0  file_size — backfilled
     buf += struct.pack("<H", _HEADER_MAGIC)        # 4  magic 0xA5E0
-    buf += struct.pack("<H", 1)                    # 6  frames = 1
+    buf += struct.pack("<H", num_frames)           # 6  frames
     buf += struct.pack("<H", width)                # 8  width
     buf += struct.pack("<H", height)               # 10 height
     buf += struct.pack("<H", _COLOR_DEPTH_RGBA)    # 12 color depth (bits)
@@ -150,18 +229,18 @@ def _build_header(width: int, height: int, num_colors: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def _build_frame(chunks: list[bytes]) -> bytes:
+def _build_frame(chunks: list[bytes], duration_ms: int = _DEFAULT_FRAME_MS) -> bytes:
     """Build a frame: 16-byte header followed by all chunk bytes. The
     frame's ``bytes_in_frame`` field is backfilled once the chunks are
     appended so callers cannot accidentally compute it wrong."""
     payload = b"".join(chunks)
     header = bytearray()
-    header += struct.pack("<I", 0)               # 0  bytes_in_frame — backfilled
-    header += struct.pack("<H", _FRAME_MAGIC)    # 4  magic 0xF1FA
-    header += struct.pack("<H", 0xFFFF)          # 6  old chunk count (use new field)
-    header += struct.pack("<H", 100)             # 8  frame duration (ms)
-    header += b"\x00" * 2                        # 10 reserved
-    header += struct.pack("<I", len(chunks))     # 12 new chunk count
+    header += struct.pack("<I", 0)                  # 0  bytes_in_frame — backfilled
+    header += struct.pack("<H", _FRAME_MAGIC)       # 4  magic 0xF1FA
+    header += struct.pack("<H", 0xFFFF)             # 6  old chunk count (use new field)
+    header += struct.pack("<H", int(duration_ms))   # 8  frame duration (ms)
+    header += b"\x00" * 2                           # 10 reserved
+    header += struct.pack("<I", len(chunks))        # 12 new chunk count
     assert len(header) == 16, f"aseprite frame header is {len(header)} bytes"
 
     frame = bytearray(header + payload)

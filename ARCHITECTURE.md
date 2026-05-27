@@ -99,21 +99,75 @@ pipeline takes 200 ms per run.
 
 ## File / format discovery
 
-`io/loader.py` is intentionally permissive: anything Pillow can open is
-accepted, including animated GIFs (we take the first frame and log a
-warning) and palette-mode (`P`) or grayscale (`L`) images (we convert to
-`RGB` or `RGBA` on entry). After the loader, the rest of the codebase only
-ever sees `RGB` or `RGBA` images.
+`io/loader.py` exposes two entry points:
 
-Each exporter in `io/exporters/` exposes a single `write(image, path,
-options)` function and is independently importable. Adding a new format is
-"create one file, register it in the export dialog's options list" — no
-other file changes are required. The native Aseprite writer
-(`io/exporters/aseprite.py`) is the most format-heavy example: it builds a
-1.3+ `.aseprite` document with a 128-byte header, single frame, layer
-chunk, embedded new-palette chunk, and zlib-compressed RGBA cel, all in
-little-endian byte order (in contrast to the big-endian `.ase` palette
-file from the sibling `palette.py`).
+- `load_image(path)` — returns the first frame of multi-frame inputs (with
+  a warning); the legacy single-image contract the rest of the codebase
+  has always relied on.
+- `load_image_sequence(path)` — returns one normalized image per frame.
+  Used by the GUI when the open dialog detects `n_frames > 1`, so animated
+  GIFs and APNGs flow into the new animation pipeline.
+
+After either entry point, every image is `RGB` or `RGBA`.
+
+Each static exporter in `io/exporters/` exposes a single `write(image,
+path, options)` function and is independently importable. **Animated**
+exporters use the parallel `write_animated(frames, path, options)`
+signature; the registry in `io/exporters/__init__.py` flags each entry
+with an `is_animated` bool so the export dialog knows which signature to
+call with. Adding a new format is "create one file, register it in the
+exporters list" — no other file changes are required. The native
+Aseprite writer (`io/exporters/aseprite.py`) is the most format-heavy
+example: it builds a 1.3+ `.aseprite` document with a 128-byte header,
+one frame header per cel, layer chunk emitted only on frame 0, embedded
+new-palette chunk, and zlib-compressed RGBA cels — all in little-endian
+byte order (in contrast to the big-endian `.ase` palette file from the
+sibling `palette.py`).
+
+## Animation pipeline
+
+Animation reuses every existing stage; what changes is *orchestration*.
+
+- **`Pipeline.run_sequence(frames, fixed_palette=…, progress=…)`** runs
+  the same per-frame stages on every frame in turn. If `fixed_palette`
+  is supplied, the quantize stage is temporarily forced into
+  `method="palette"` for the call's duration (try/finally restores the
+  user's original settings on exit), so every output frame snaps to the
+  same colors. **Without this freeze, adaptive quantization picks a
+  slightly different palette per frame and the output flickers.**
+- **`core/animation.derive_global_palette(frames, …)`** builds the
+  frozen palette: sample N evenly-spaced frames, LANCZOS-downscale to
+  fit a fixed pixel budget, union them, run Pillow's MEDIANCUT once,
+  return `(N, 3) uint8`.
+- **Export concurrency.** The preview `Worker` (drop-old-jobs latest-
+  wins semantics) is correct for live preview but wrong for export —
+  dropping a frame would corrupt the output. `ExportDialog` instead
+  spawns a dedicated `_AnimatedExportWorker` `QThread` per export with
+  a progress bar. The worker builds a *fresh* `Pipeline` from the
+  passed-in snapshot, so it is isolated from the preview pipeline that
+  is still serving live UI updates.
+- **Preview pane timeline.** `PreviewPane` gains a thin row under the
+  two views — play button, scrubber, frame label. The pane stays
+  presentation-only: it emits `frame_changed(idx)` and lets the
+  controller decide what to render. The play timer also lives in the
+  pane (UI timing belongs there, not in the controller).
+
+## Custom palette editor
+
+The palette picker grows an "Edit…" button that opens a modal
+`PaletteEditorDialog`. The dialog mutates a local `(N, 3) uint8` array
+— the same shape every other palette path in the codebase already
+speaks — and on Accepted emits the existing `palette_changed` signal
+that `ControlsPanel._on_palette_changed` already routes into
+`stage.params["palette"]`. No new plumbing was needed downstream.
+
+`io/exporters/palette.py` carries two parallel function families: the
+existing `write_*(image, path)` (registry-callable) and new
+`write_*_array(palette, path)` siblings used by the editor's "Save as…"
+flow. The image-based functions delegate to the array variants, so byte-
+identical output is guaranteed for the same color list. Adding a new
+palette format is a one-file change with both signatures implemented in
+one place.
 
 ## Project / tooling conventions
 
