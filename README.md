@@ -1,0 +1,74 @@
+# img2pxl
+
+A desktop GUI that converts any raster image into pixel art using a
+configurable pipeline, with live preview and multi-format export.
+
+Built on PySide6 (Qt), Pillow, and numpy. The image pipeline is implemented
+as a pure-Python module with no Qt dependency, so it is also usable from a
+script or notebook.
+
+## Features
+
+### Pipeline (each stage is individually toggleable)
+
+1. **Preprocess** — sharpen, saturation and contrast adjustment before any
+   resolution change so detail survives the downscale.
+2. **Downscale** — block-average reduction to a target grid (e.g. 64×64).
+   Performed in linear-light (gamma-correct) when enabled, which avoids the
+   muddy mid-tones you get from naive sRGB averaging. Toggle the gamma
+   correction off if you specifically want the classic "muddy" look.
+3. **Quantize** — pick one of:
+   - Adaptive: median-cut, k-means (LAB-space, perceptual), or octree
+   - Posterize: bits-per-channel reduction
+   - Preset palette snap: NES, GameBoy, PICO-8, CGA, C64, MSX, ZX Spectrum
+   - Custom: load any `.gpl` (GIMP) or `.hex` (plain hex list) palette
+4. **Dither** — Floyd-Steinberg error diffusion or ordered Bayer (2×2 / 4×4 /
+   8×8) matrices, applied against the chosen palette.
+5. **Edges** — Sobel edge detection composited as darker pixels for a crisp
+   outlined sprite look.
+6. **Outline** — thin darker border around contiguous color regions.
+7. **Upscale** — nearest-neighbor render at display size with hard pixel
+   edges (the "pixel art" appearance most users expect).
+
+### Exports (any combination)
+
+- **PNG** — true-resolution (e.g. 64×64) and/or upscaled with hard edges
+- **GIF** — static with baked-in palette, or animated "progressive
+  pixelation" showing the conversion in stages
+- **SVG** — one `<rect>` per pixel (with horizontal run-length grouping to
+  keep file size sane), resolution-independent
+- **Palette files** — `.gpl` (GIMP / Krita), `.ase` (Adobe Swatch /
+  Aseprite), `.hex` (plain text)
+
+## Quick start
+
+```bash
+# Install (uv handles the venv and resolves dependencies from pyproject.toml)
+uv sync
+
+# Launch the GUI
+uv run img2pxl
+# or equivalently
+uv run python -m img2pxl
+
+# Run the tests
+uv run pytest
+
+# Headless smoke test — convert one image with default settings
+uv run python -m img2pxl.core.pipeline --in path/to/photo.jpg --out out.png
+```
+
+## Project layout
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the "why" behind the structure.
+The short version:
+
+- `src/img2pxl/core/` — pure-Python image pipeline (no Qt imports). Testable
+  in isolation; reusable from a script.
+- `src/img2pxl/io/` — file loaders and per-format exporters.
+- `src/img2pxl/gui/` — PySide6 widgets, the controller that bridges widget
+  state to the pipeline, and the worker thread that keeps the UI responsive.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright © 2026 digster.

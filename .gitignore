@@ -1,0 +1,32 @@
+# ----- Python -----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ----- uv / packaging -----
+.venv/
+dist/
+build/
+*.whl
+
+# ----- Project artifacts -----
+# Generated exports from manual GUI runs; we never want these in git.
+/exports/
+/out/
+/tmp/
+
+# Pytest may drop screenshots here when GUI smoke tests run.
+/tests/_screenshots/
+
+# ----- OS / editor noise -----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

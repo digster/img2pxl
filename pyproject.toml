@@ -1,0 +1,72 @@
+[project]
+name = "img2pxl"
+version = "0.1.0"
+description = "Desktop GUI that converts any image into pixel art with a configurable pipeline (downscale, palette quantization, dithering, edges, outline) and multi-format export."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "digster" }]
+keywords = ["pixel-art", "image-processing", "gui", "pyside6", "retro"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: X11 Applications :: Qt",
+    "Environment :: MacOS X",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Multimedia :: Graphics :: Editors :: Raster-Based",
+]
+
+# Runtime dependencies. Pinned to floors that we have actually tested against;
+# uv resolves the rest. Pillow handles raster IO + a few of the cheap filters,
+# numpy does the vectorized pixel math, scipy gives us a fast KD-tree for
+# nearest-palette-color lookups, and PySide6 is the GUI toolkit.
+dependencies = [
+    "PySide6>=6.6",
+    "Pillow>=10.0",
+    "numpy>=1.26",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-qt>=4.4",     # only used for the few GUI smoke tests
+    "ruff>=0.5",
+]
+
+# `uv run img2pxl` launches the GUI; the same code is reachable via
+# `python -m img2pxl` thanks to src/img2pxl/__main__.py.
+[project.scripts]
+img2pxl = "img2pxl.gui.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/img2pxl"]
+
+# ----- Tooling configuration --------------------------------------------------
+
+[tool.pytest.ini_options]
+# `src` layout: pytest must discover the installed package, not the in-tree
+# source. We add `src` to pythonpath so `uv run pytest` works even before a
+# full `uv pip install -e .` has happened.
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# A modest set: pyflakes, pycodestyle, isort, bugbear, pyupgrade.
+select = ["E", "F", "I", "B", "UP", "W"]
+ignore = [
+    "E501",  # line length is enforced by the formatter
+]
