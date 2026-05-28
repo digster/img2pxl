@@ -37,6 +37,12 @@ dev = [
     "pytest-qt>=4.4",     # only used for the few GUI smoke tests
     "ruff>=0.5",
 ]
+# Build-only deps for producing standalone bundles (`./packaging/build_*`).
+# Kept separate from `dev` so test installs stay lean. The 6.10 floor is
+# the first PyInstaller release with the PySide6 6.6+ hook fixes we rely on.
+packaging = [
+    "pyinstaller>=6.10",
+]
 
 # `uv run img2pxl` launches the GUI; the same code is reachable via
 # `python -m img2pxl` thanks to src/img2pxl/__main__.py.

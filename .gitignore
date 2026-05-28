@@ -24,6 +24,19 @@ build/
 # Pytest may drop screenshots here when GUI smoke tests run.
 /tests/_screenshots/
 
+# ----- PyInstaller -----
+# `build/` and `dist/` are already covered above; the lines below document
+# the specific artifacts produced by ./packaging/build_*.{sh,ps1}.
+*.spec.bak
+packaging/build/
+packaging/.tools/
+/dist/*.dmg
+/dist/*.AppImage
+/dist/*.zip
+/dist/img2pxl.app/
+/dist/img2pxl/
+/dist/img2pxl.AppDir/
+
 # ----- OS / editor noise -----
 .DS_Store
 Thumbs.db

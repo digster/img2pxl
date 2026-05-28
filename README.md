@@ -104,6 +104,41 @@ uv run pytest
 uv run python -m img2pxl.core.pipeline --in path/to/photo.jpg --out out.png
 ```
 
+## Build a standalone app
+
+Produce double-clickable bundles that run without uv or a system Python.
+PyInstaller is pulled in by a dedicated `packaging` extra (so plain
+`uv sync` and `uv sync --extra dev` stay lean):
+
+```bash
+# 1. Install the build-only dependencies.
+uv sync --extra packaging
+
+# 2. Run the script for your platform.
+./packaging/build_macos.sh        # → dist/img2pxl.app  +  dist/img2pxl-<version>.dmg
+./packaging/build_linux.sh        # → dist/img2pxl-<version>-x86_64.AppImage
+packaging\build_windows.ps1       # → dist\img2pxl\  +  dist\img2pxl-<version>-windows.zip
+```
+
+Bundles are unsigned, so the first launch will be slow on macOS
+(Gatekeeper scan) and trigger SmartScreen on Windows. If you redistribute
+the macOS `.dmg`, recipients can clear the quarantine flag with:
+
+```bash
+xattr -d com.apple.quarantine img2pxl-<version>.dmg
+```
+
+The version baked into every artifact name comes from
+`img2pxl.__version__` in [src/img2pxl/\_\_init\_\_.py](src/img2pxl/__init__.py)
+— bump that constant (and the matching one in `pyproject.toml`) before a
+release.
+
+Drop an app icon at `packaging/icons/img2pxl.{icns,ico,png}` and the
+spec picks it up automatically — no script edits needed. See
+[packaging/README.md](packaging/README.md) for the developer-facing
+details and [ARCHITECTURE.md](ARCHITECTURE.md) § Packaging for the
+hidden-imports / excludes rationale.
+
 ## Project layout
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the "why" behind the structure.

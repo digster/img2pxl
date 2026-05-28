@@ -183,3 +183,73 @@ one place.
 - **No CLAUDE.md content is checked in.** Per the user's global convention
   the file exists but is empty; project-specific guidance lives in this
   file and the README.
+
+## Packaging
+
+We ship standalone bundles via PyInstaller, driven by a single
+cross-platform spec at `packaging/img2pxl.spec`. The per-platform scripts
+in `packaging/` only handle the post-PyInstaller wrapping (DMG creation
+on macOS, ZIP on Windows, AppDir + appimagetool on Linux).
+
+### Why one cross-platform `.spec` instead of three
+
+The codebase has exactly one platform-specific code path (the macOS
+toolbar styling tweak in `src/img2pxl/gui/main_window.py`). Forking the
+spec across three files would invite slow drift as the dependency set
+changes. The spec instead:
+
+- Wraps the macOS-only `BUNDLE(...)` block in `if sys.platform == 'darwin'`.
+- Resolves the per-platform icon via an `os.path.exists`-guarded path
+  under `packaging/icons/`, so the spec is valid before any icon assets
+  exist and starts using them the moment they're dropped in.
+
+### Hidden imports — the why per scipy entry
+
+PyInstaller's scipy hook is conservative. The spec pre-lists:
+
+- `scipy.cluster.vq`, `scipy.spatial`, `scipy.spatial.ckdtree` — directly
+  imported by `core/stages/quantize.py` (`kmeans2`, `cKDTree`). These are
+  *required*; the rest are *defensive*.
+- `scipy.special.cython_special`, `scipy._lib.array_api_compat[.numpy[.fft]]`,
+  `scipy.sparse.csgraph._validation`, `scipy._cyutility` — submodules
+  historically dropped by the hook in scipy 1.14+ frozen builds.
+
+Adding extras is cheap (≪1 MB each); the alternative is a frozen-only
+`ImportError` on a user's machine, which is the worst place to discover
+the gap.
+
+### The PySide6 exclude list (and the rule for editing it)
+
+The spec excludes every PySide6 sub-module the codebase doesn't import —
+QtWebEngine, QtMultimedia, QtCharts, QtQuick/QtQml, Qt3D*, QtPdf,
+QtBluetooth, etc. This trims the bundle by ~80–120 MB.
+
+**Rule when adding a feature that needs an excluded module** (e.g. SVG
+rendering would need `QtSvg`, hitting a remote palette URL would need
+`QtNetwork`): *remove the matching entry from the EXCLUDES list in the
+spec AND add a one-liner to this section explaining why.* Skipping the
+documentation step is how the list rots into a mystery.
+
+### One-folder vs one-file
+
+We use one-folder (`COLLECT(...)` not `--onefile`):
+
+- Qt's plugin discovery on macOS misbehaves when binaries are re-extracted
+  to a fresh temp dir on every launch.
+- Cold-cache startup is noticeably faster.
+- The `.dmg` / `.AppImage` wrapper hides the folder structure from users,
+  so there is no UX downside.
+
+### Version flow
+
+Build scripts read `img2pxl.__version__` from `src/img2pxl/__init__.py:15`
+via `uv run python -c`. The same value is declared in
+`pyproject.toml:3`; both must be bumped together. A future
+`scripts/bump_version.py` to keep them in lockstep is captured as a
+follow-up — for now it's a manual two-line edit per release.
+
+### Distribution scope
+
+Current scripts target *unsigned* personal-use bundles. Code signing,
+notarization, and the GitHub Actions matrix to build all three artifacts
+on tag push are explicitly out of scope and deferred.
