@@ -11,6 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from PIL import Image
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QToolBar
 
 from img2pxl.gui.main_window import MainWindow
@@ -120,6 +121,34 @@ def test_opacity_sliders_stay_in_lockstep(qtbot):
     assert win.preview._right_scene._alpha == 200
 
     win.controller.shutdown()
+
+
+def test_grid_action_toggles_on_toolbar_click(qtbot):
+    """Clicking the toolbar's grid button must flip ``grid_action``.
+
+    Regression test for a macOS-only bug where the toolbar grid widget
+    was a single ``QToolButton`` with ``MenuButtonPopup`` mode — the
+    whole button face opened the settings popup instead of toggling
+    the action, so once the grid was on there was no way to turn it
+    off from the toolbar. The fix uses ``toolbar.addAction(...)`` to
+    let Qt own the button (gets the native checked-state highlight
+    and correct click routing); this test locks that in.
+    """
+    win = MainWindow()
+    qtbot.addWidget(win)
+
+    toolbar = win.findChildren(QToolBar)[0]
+    btn = toolbar.widgetForAction(win.grid_action)
+    assert btn is not None, "grid_action should be exposed as a toolbar widget"
+
+    # Click → on, click → off. If the toolbar button were routing to a
+    # menu instead of the action (the old bug), neither click would
+    # change ``isChecked()`` and both asserts below would fail.
+    assert win.grid_action.isChecked() is False
+    qtbot.mouseClick(btn, Qt.MouseButton.LeftButton)
+    assert win.grid_action.isChecked() is True
+    qtbot.mouseClick(btn, Qt.MouseButton.LeftButton)
+    assert win.grid_action.isChecked() is False
 
     win.controller.shutdown()
 

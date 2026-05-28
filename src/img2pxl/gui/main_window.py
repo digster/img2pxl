@@ -10,7 +10,16 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QColorDialog,
     QDockWidget,
@@ -35,6 +44,36 @@ from img2pxl.gui.widgets.controls_panel import ControlsPanel
 from img2pxl.gui.widgets.export_dialog import ExportDialog, ExportInputs
 from img2pxl.gui.widgets.preview_pane import PreviewPane
 from img2pxl.io.loader import load_image, load_image_sequence
+
+
+def _make_grid_icon() -> QIcon:
+    """Render a small grid into a 16×16 transparent pixmap for the toolbar.
+
+    Qt's ``StandardPixmap`` enum has no real grid glyph, so we paint one
+    ourselves. The icon gives ``grid_action`` something to render under
+    the native toolbar style — important on macOS, where a text-only
+    checkable toolbar button's "checked" highlight is too subtle to read
+    against the surrounding chrome. An icon anchors that highlight so
+    the on/off state is obvious at a glance.
+    """
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    # Light grey reads well on the dark toolbar Qt uses by default on
+    # macOS; if the project ever supports a light theme, wire this to
+    # ``palette().color(WindowText)`` instead.
+    pen = QPen(QColor(220, 220, 220))
+    pen.setWidth(1)
+    painter.setPen(pen)
+    # Outer rectangle + two internal verticals + two horizontals — a
+    # 3×3 grid that reads unambiguously as "pixel grid" at 16×16.
+    painter.drawRect(1, 1, 13, 13)
+    painter.drawLine(6, 1, 6, 14)
+    painter.drawLine(10, 1, 10, 14)
+    painter.drawLine(1, 6, 14, 6)
+    painter.drawLine(1, 10, 14, 10)
+    painter.end()
+    return QIcon(pm)
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +201,11 @@ class MainWindow(QMainWindow):
         self.grid_action.setChecked(False)
         self.grid_action.setShortcut(QKeySequence("Ctrl+G"))
         self.grid_action.setToolTip("Toggle pixel grid overlay (Ctrl+G)")
+        # The icon anchors the toolbar button's native checked-state
+        # highlight — without it, the on/off state is essentially
+        # invisible on macOS where text-only checkable QToolButtons
+        # don't render a clear pressed appearance.
+        self.grid_action.setIcon(_make_grid_icon())
         self.grid_action.toggled.connect(self.preview.set_grid_visible)
 
         # Color picker — opens QColorDialog and writes the RGB back. We
@@ -250,22 +294,36 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.open_action)
         toolbar.addAction(self.export_action)
 
-        # ----- Pixel-grid tool button -----
-        # Single button with a split face / dropdown arrow. The face
-        # itself toggles grid_action (so it stays in lockstep with the
-        # View-menu entry); the arrow opens a small popup containing the
-        # color picker and an opacity slider. This compresses three
-        # controls into one toolbar slot, matching the look of, e.g.,
-        # Affinity Photo's "Tool options" buttons.
-        grid_btn = QToolButton(toolbar)
-        grid_btn.setDefaultAction(self.grid_action)
-        grid_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        grid_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        popup = QMenu(grid_btn)
+        # ----- Pixel-grid toggle -----
+        # Use toolbar.addAction() — the same idiom as Open / Export
+        # above — so Qt creates and styles the QToolButton internally.
+        # That gets us the platform's native checked-state highlight
+        # (essential on macOS) and a click that routes straight to the
+        # action's toggle. An earlier version wrapped grid_action in a
+        # custom QToolButton with MenuButtonPopup mode to pack the
+        # settings popup into the same widget — on macOS the native
+        # style merged the face and arrow regions, so the whole button
+        # opened the popup and the toggle never fired. Splitting the
+        # toggle from its settings is the durable cross-platform fix.
+        toolbar.addAction(self.grid_action)
+
+        # ----- Pixel-grid settings popup (separate button) -----
+        # A dedicated dropdown with InstantPopup mode: every click
+        # opens the colour / opacity menu, no ambiguity with the
+        # toggle next to it. Keeping it as its own toolbar control
+        # preserves the one-click access to colour + opacity that was
+        # part of the original UX decision — it just lives in its own
+        # button now instead of sharing one with the toggle.
+        grid_settings_btn = QToolButton(toolbar)
+        grid_settings_btn.setText("Grid…")
+        grid_settings_btn.setToolTip("Grid color and opacity")
+        grid_settings_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        grid_settings_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        popup = QMenu(grid_settings_btn)
         popup.addAction(self.grid_color_action)
         popup.addAction(self._build_opacity_widget_action(parent=popup))
-        grid_btn.setMenu(popup)
-        toolbar.addWidget(grid_btn)
+        grid_settings_btn.setMenu(popup)
+        toolbar.addWidget(grid_settings_btn)
 
     def _on_open(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
