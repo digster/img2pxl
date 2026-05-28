@@ -9,15 +9,23 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
+from PySide6.QtCore import QObject, Qt
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence
 from PySide6.QtWidgets import (
+    QColorDialog,
     QDockWidget,
     QFileDialog,
+    QHBoxLayout,
+    QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
+    QSlider,
     QStatusBar,
     QStyle,
+    QToolButton,
+    QWidget,
+    QWidgetAction,
 )
 
 from PIL import Image
@@ -55,13 +63,33 @@ class MainWindow(QMainWindow):
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("Open an image to begin (File ▸ Open…)")
 
+        # ---- Pixel-grid overlay state ------------------------------------
+        # Per-session only — no QSettings persistence (project doesn't use
+        # any). Defaults match the look in the original mockup: dark line
+        # at ~31% alpha. The opacity slider clamps to >=10 so an "on"
+        # toggle never silently means invisible.
+        self._grid_color: QColor = QColor(0, 0, 0)
+        self._grid_opacity: int = 80           # 0..255
+        # Every slider widget we build for opacity (one per menu the
+        # control appears in) is registered here so they can be kept in
+        # lockstep when any one of them moves. See _on_grid_opacity_changed.
+        self._opacity_sliders: list[QSlider] = []
+
         # ---- Menu bar + toolbar ------------------------------------------
-        # Build the menu first so the QAction instances exist; the toolbar
+        # Build the menus first so the QAction instances exist; the toolbar
         # then re-uses the same QActions so enabled state, shortcuts, and
         # triggers stay automatically synced between menu and toolbar.
         self._source_path: Path | None = None
         self._build_menu()
+        self._build_view_menu()
         self._build_toolbar()
+
+        # Push the initial grid style down to the preview pane so the
+        # scene's cached state matches our own. Visibility stays False
+        # (grid_action starts unchecked), so nothing draws until the
+        # user toggles it.
+        self.preview.set_grid_color(self._grid_color)
+        self.preview.set_grid_opacity(self._grid_opacity)
 
         # ---- Wire signals ------------------------------------------------
         self.controls.params_changed.connect(self.controller.request_run)
@@ -121,6 +149,95 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(self.quit_action)
 
+    def _build_view_menu(self) -> None:
+        # Three menu items share one canonical set of QActions:
+        #   1. The View menu (built here).
+        #   2. The toolbar tool-button face (built in _build_toolbar).
+        #   3. The toolbar tool-button dropdown popup (also _build_toolbar).
+        # Sharing the QAction means checked-state, tooltips, shortcut,
+        # and enabled-state stay in sync across all three with no extra
+        # wiring on our side.
+        self.grid_action = QAction("&Pixel grid", self)
+        self.grid_action.setCheckable(True)
+        self.grid_action.setChecked(False)
+        self.grid_action.setShortcut(QKeySequence("Ctrl+G"))
+        self.grid_action.setToolTip("Toggle pixel grid overlay (Ctrl+G)")
+        self.grid_action.toggled.connect(self.preview.set_grid_visible)
+
+        # Color picker — opens QColorDialog and writes the RGB back. We
+        # deliberately strip the dialog's alpha component so the opacity
+        # slider stays the single source of truth for line transparency.
+        self.grid_color_action = QAction("Grid &color…", self)
+        self.grid_color_action.triggered.connect(self._on_pick_grid_color)
+
+        view_menu = self.menuBar().addMenu("&View")
+        view_menu.addAction(self.grid_action)
+        view_menu.addAction(self.grid_color_action)
+        # Opacity widget action lives inside the View menu and gets a
+        # twin inside the toolbar popup — see _build_toolbar. We build a
+        # fresh widget per menu because a QWidget can only have one
+        # parent; cross-menu sync happens through _on_grid_opacity_changed.
+        view_menu.addAction(self._build_opacity_widget_action(parent=view_menu))
+
+    def _build_opacity_widget_action(self, parent: QObject) -> QWidgetAction:
+        """Factory: a horizontal label + slider + value-label, in a QWidgetAction.
+
+        Callable twice (View menu + toolbar popup) since QWidget parents
+        are single-owner. Each call appends the new slider to
+        ``self._opacity_sliders`` so the cross-menu sync slot can keep
+        them in lockstep.
+        """
+        holder = QWidget(parent if isinstance(parent, QWidget) else None)
+        layout = QHBoxLayout(holder)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.addWidget(QLabel("Opacity"))
+
+        slider = QSlider(Qt.Orientation.Horizontal, holder)
+        # 10..255: keeping the floor above zero means the user can never
+        # accidentally land on "on but invisible" by dragging fully left.
+        slider.setRange(10, 255)
+        slider.setValue(self._grid_opacity)
+        slider.setFixedWidth(140)
+        slider.valueChanged.connect(self._on_grid_opacity_changed)
+        layout.addWidget(slider)
+
+        value_lbl = QLabel(str(self._grid_opacity), holder)
+        value_lbl.setMinimumWidth(28)
+        # Lambda default-arg binds the *current* value_lbl reference so
+        # this stays correct across multiple factory calls.
+        slider.valueChanged.connect(lambda v, lbl=value_lbl: lbl.setText(str(v)))
+        layout.addWidget(value_lbl)
+
+        self._opacity_sliders.append(slider)
+
+        wa = QWidgetAction(parent)
+        wa.setDefaultWidget(holder)
+        return wa
+
+    def _on_grid_opacity_changed(self, value: int) -> None:
+        # Push to the preview pane, then echo to every *other* registered
+        # slider so the View menu and toolbar popup show the same value
+        # no matter which one the user dragged. blockSignals avoids a
+        # feedback loop where the echo re-fires this slot.
+        self._grid_opacity = int(value)
+        self.preview.set_grid_opacity(self._grid_opacity)
+        for s in self._opacity_sliders:
+            if s.value() != value:
+                s.blockSignals(True)
+                s.setValue(value)
+                s.blockSignals(False)
+
+    def _on_pick_grid_color(self) -> None:
+        # Pass only the opaque RGB to the dialog; on accept, store back
+        # without alpha so the slider remains the single source of truth.
+        initial = QColor(self._grid_color)
+        initial.setAlpha(255)
+        chosen = QColorDialog.getColor(initial, self, "Grid color")
+        if not chosen.isValid():
+            return
+        self._grid_color = QColor(chosen.red(), chosen.green(), chosen.blue())
+        self.preview.set_grid_color(self._grid_color)
+
     def _build_toolbar(self) -> None:
         # The toolbar lives at the top of the main window and exposes the
         # two highest-frequency actions (Open, Export). Buttons share their
@@ -132,6 +249,23 @@ class MainWindow(QMainWindow):
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         toolbar.addAction(self.open_action)
         toolbar.addAction(self.export_action)
+
+        # ----- Pixel-grid tool button -----
+        # Single button with a split face / dropdown arrow. The face
+        # itself toggles grid_action (so it stays in lockstep with the
+        # View-menu entry); the arrow opens a small popup containing the
+        # color picker and an opacity slider. This compresses three
+        # controls into one toolbar slot, matching the look of, e.g.,
+        # Affinity Photo's "Tool options" buttons.
+        grid_btn = QToolButton(toolbar)
+        grid_btn.setDefaultAction(self.grid_action)
+        grid_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        grid_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        popup = QMenu(grid_btn)
+        popup.addAction(self.grid_color_action)
+        popup.addAction(self._build_opacity_widget_action(parent=popup))
+        grid_btn.setMenu(popup)
+        toolbar.addWidget(grid_btn)
 
     def _on_open(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
@@ -189,6 +323,10 @@ class MainWindow(QMainWindow):
         # frozen global palette. The snapshot makes that thread-safe
         # against the live preview worker.
         source_frames = self.controller.current_frames()
+        # Forward current grid state so the dialog can pre-tick its
+        # "Include grid overlay" checkbox and bake the same color +
+        # opacity into the upscaled-PNG / SVG outputs. We pass a plain
+        # RGBA tuple (not QColor) so the IO layer can stay Qt-free.
         dlg = ExportDialog(
             ExportInputs(
                 true_resolution=result.true_resolution,
@@ -196,6 +334,13 @@ class MainWindow(QMainWindow):
                 source_basename=self._source_path.stem,
                 source_frames=source_frames,
                 pipeline_snapshot=self.controller.pipeline.snapshot(),
+                grid_enabled=self.grid_action.isChecked(),
+                grid_color=(
+                    self._grid_color.red(),
+                    self._grid_color.green(),
+                    self._grid_color.blue(),
+                    self._grid_opacity,
+                ),
             ),
             self,
         )
@@ -209,6 +354,14 @@ class MainWindow(QMainWindow):
         # We show the upscaled display image in the preview pane so the
         # user sees crunchy pixel-art instead of a tiny 64×64 thumbnail.
         self.preview.set_preview(result.display)
+        # Derive the integer upscale factor and push it to the grid
+        # overlay so cell pitch tracks pipeline changes (e.g. the user
+        # adjusting downscale.target_size). UpscaleStage guarantees
+        # ``display = true_res × integer_scale``, so floor-division is
+        # exact — the guard is purely defensive against future changes.
+        true_w = result.true_resolution.size[0]
+        cell = result.display.size[0] // true_w if true_w > 0 else 0
+        self.preview.set_grid_cell_size(cell)
 
     # ------------------------------------------------------------------
     # Shutdown

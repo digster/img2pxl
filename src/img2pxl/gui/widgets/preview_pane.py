@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPainter, QPixmap, QWheelEvent
+from PySide6.QtCore import QLineF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
     QGraphicsPixmapItem,
     QGraphicsScene,
@@ -95,6 +95,119 @@ class _ZoomableView(QGraphicsView):
 _DEFAULT_PLAY_INTERVAL_MS = 100
 
 
+class _GridScene(QGraphicsScene):
+    """A QGraphicsScene that paints a hairline pixel grid on top of its items.
+
+    The grid aligns to every Nth scene unit, where N is the integer
+    upscale factor pushed in by MainWindow (``display_w // true_w``).
+    Drawing happens in ``drawForeground`` so the lines land *after* the
+    pixmap item — including across any transparent regions — without
+    juggling z-values or extra ``QGraphicsItem`` instances.
+
+    Each setter calls ``self.invalidate(layers=ForegroundLayer)`` so the
+    cached pixmap layer never repaints when only the grid state changes.
+    That makes opacity-slider drags feel instant even at large display
+    sizes.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        # Default to a dark line at ~31% alpha — matches the screenshot
+        # the feature was modelled on. MainWindow pushes its own values
+        # right after construction; these are just safe fallbacks.
+        self._visible: bool = False
+        self._color: QColor = QColor(0, 0, 0)
+        self._alpha: int = 80
+        self._cell_size: int = 0
+
+    # ------------------------------------------------------------------
+    # Public setters — all repaint only the foreground layer.
+    # ------------------------------------------------------------------
+
+    def set_grid_visible(self, visible: bool) -> None:
+        self._visible = bool(visible)
+        self.invalidate(layers=QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def set_grid_color(self, color: QColor) -> None:
+        # Store RGB only; alpha is held separately so the opacity slider
+        # remains the single source of truth for line transparency.
+        self._color = QColor(color.red(), color.green(), color.blue())
+        self.invalidate(layers=QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def set_grid_opacity(self, alpha: int) -> None:
+        # Clamp defensively — the GUI sliders use 10..255 but a future
+        # caller might pass through anything.
+        self._alpha = max(0, min(255, int(alpha)))
+        self.invalidate(layers=QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def set_grid_cell_size(self, cell: int) -> None:
+        self._cell_size = max(0, int(cell))
+        self.invalidate(layers=QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    # ------------------------------------------------------------------
+    # Paint
+    # ------------------------------------------------------------------
+
+    def drawForeground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802 — Qt naming
+        # Three short-circuits, cheapest first:
+        #   1. toggle off
+        #   2. no integer upscale (cell < 2 would carpet the image with lines)
+        #   3. no pixmap loaded yet (scene rect empty)
+        if not self._visible or self._cell_size < 2:
+            return
+        scene_rect = self.sceneRect()
+        if scene_rect.isEmpty():
+            return
+
+        # Compose RGB + stored alpha into a single QColor for the pen.
+        # Building the QColor each paint is essentially free; storing it
+        # cached would only matter if we paint millions of times a second.
+        pen_color = QColor(self._color)
+        pen_color.setAlpha(self._alpha)
+        pen = QPen(pen_color)
+        # width=0 + cosmetic=True is Qt's documented sentinel for
+        # "always 1 device pixel" — lines stay hairline at any zoom and
+        # never blur. Without cosmetic, lines would scale with the view
+        # transform and look chunky when zoomed in.
+        pen.setWidth(0)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+
+        # Clip iteration to the exposed rect intersected with the scene
+        # rect. Qt passes us ``rect`` (the dirty viewport area in scene
+        # coordinates) so we only emit lines that can actually be seen.
+        # Without this clamp, a zoomed-out 4096px display image would
+        # iterate thousands of off-screen lines on every paint.
+        visible = rect.intersected(scene_rect)
+        cell = self._cell_size
+
+        # First grid line at or above ``visible.left()`` whose x is a
+        # multiple of cell. Walk by ``cell`` until past the right edge.
+        first_x = int((visible.left() // cell) * cell)
+        first_y = int((visible.top() // cell) * cell)
+        # Lines extend the full sceneRect span (not the visible rect)
+        # because Qt clips them at the viewport edge for us; this also
+        # avoids visible "line ends" at the dirty-region boundary when
+        # only part of the view is being redrawn.
+        top = scene_rect.top()
+        bottom = scene_rect.bottom()
+        left = scene_rect.left()
+        right = scene_rect.right()
+
+        lines: list[QLineF] = []
+        x = float(first_x)
+        while x <= visible.right():
+            lines.append(QLineF(x, top, x, bottom))
+            x += cell
+        y = float(first_y)
+        while y <= visible.bottom():
+            lines.append(QLineF(left, y, right, y))
+            y += cell
+
+        if lines:
+            painter.drawLines(lines)
+
+
 class PreviewPane(QWidget):
     """Two scenes, two views, synchronized transforms, optional timeline."""
 
@@ -106,7 +219,11 @@ class PreviewPane(QWidget):
         super().__init__(parent)
 
         self._left_scene = QGraphicsScene(self)
-        self._right_scene = QGraphicsScene(self)
+        # The right (preview) scene is a _GridScene so it can paint an
+        # optional pixel-grid overlay on top of the pixmap. The left
+        # scene stays plain — the original image has no pixel-art grid
+        # to align to. See _GridScene above for the rendering details.
+        self._right_scene = _GridScene(self)
         self._left_item: QGraphicsPixmapItem | None = None
         self._right_item: QGraphicsPixmapItem | None = None
 
@@ -177,6 +294,25 @@ class PreviewPane(QWidget):
         self._right_item = self._set_scene_image(self._right_scene, self._right_item, image)
         if image is not None and self._right_item is not None:
             self._right_view.fitInView(self._right_item, Qt.AspectRatioMode.KeepAspectRatio)
+
+    # ----- Grid overlay --------------------------------------------------
+    # Thin passthroughs to ``_right_scene``. They exist so callers (and
+    # tests) never need to know that the right scene is a special
+    # subclass — ``_GridScene`` stays an implementation detail.
+
+    def set_grid_visible(self, visible: bool) -> None:
+        self._right_scene.set_grid_visible(visible)
+
+    def set_grid_color(self, color: QColor) -> None:
+        self._right_scene.set_grid_color(color)
+
+    def set_grid_opacity(self, alpha: int) -> None:
+        """``alpha`` is in 0..255 (Qt's native scale)."""
+        self._right_scene.set_grid_opacity(alpha)
+
+    def set_grid_cell_size(self, cell: int) -> None:
+        """Pitch in scene-units; equals the integer pipeline upscale factor."""
+        self._right_scene.set_grid_cell_size(cell)
 
     def set_timeline(self, frame_count: int) -> None:
         """Show/hide the timeline strip.

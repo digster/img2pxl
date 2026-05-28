@@ -81,6 +81,13 @@ class ExportInputs:
     # the live pipeline object (which the preview worker is still using).
     source_frames: list[Image.Image] | None = None
     pipeline_snapshot: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Pixel-grid overlay state, forwarded from MainWindow so the dialog
+    # can default the "Include grid overlay" checkbox to whatever the
+    # preview is showing right now and bake the *same* color + opacity
+    # into display-resolution outputs. Plain RGBA tuple — not QColor —
+    # so the IO writers stay Qt-free.
+    grid_enabled: bool = False
+    grid_color: tuple[int, int, int, int] = (0, 0, 0, 80)
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +262,18 @@ class ExportDialog(QDialog):
         outer.addLayout(pattern_row)
         outer.addWidget(QLabel("Available placeholders: {basename}, {format}, {size}"))
 
+        # Grid-overlay opt-in. We default to whatever the live preview's
+        # toggle is set to (passed in via ExportInputs.grid_enabled) so
+        # users who toggled the preview grid on don't have to find this
+        # checkbox separately. The hint text spells out that only the
+        # display-resolution formats honour it — true-resolution outputs
+        # ignore the flag silently (their writers swallow it via **_).
+        self._grid_cb = QCheckBox(
+            "Include grid overlay (applies to upscaled PNG and SVG)"
+        )
+        self._grid_cb.setChecked(inputs.grid_enabled)
+        outer.addWidget(self._grid_cb)
+
         # Format rows.
         outer.addWidget(QLabel("Formats:"))
         for entry in EXPORTERS:
@@ -362,6 +381,13 @@ class ExportDialog(QDialog):
             if not cb.isChecked():
                 continue
             options = _gather_option_values(opts)
+            # Thread the grid-overlay opt-in through every static writer.
+            # Only ``png.write_upscaled`` and ``svg.write`` look at these
+            # kwargs; the rest swallow them via ``**_`` and produce
+            # grid-free output as before. We use setdefault so a future
+            # per-format option named "grid" or "grid_color" still wins.
+            options.setdefault("grid", self._grid_cb.isChecked())
+            options.setdefault("grid_color", self._inputs.grid_color)
             target = out_dir / (pattern.format(
                 basename=self._inputs.source_basename,
                 format=fmt_id,

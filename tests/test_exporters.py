@@ -72,6 +72,41 @@ def test_png_upscale_scales_dimensions(tmp_path: Path, checker_8):
     assert reloaded.size == (32, 32)
 
 
+def test_png_upscale_with_grid_writes_lines(tmp_path: Path, checker_8):
+    """Grid bake-in: passing ``grid=True`` should paint cell-boundary
+    pixels in the requested colour. We use a fully-opaque red so the
+    composite produces exact-red pixels we can identify with a simple
+    pixel-value check (alpha blending would muddy the comparison).
+    """
+    out = tmp_path / "with_grid.png"
+    # 8×8 checker × scale=4 → 32×32 PNG with cell boundaries at every
+    # multiple of 4 (x = 0, 4, 8, …, 32).
+    png.write_upscaled(checker_8, out, scale=4, grid=True, grid_color=(255, 0, 0, 255))
+    reloaded = Image.open(out).convert("RGBA")
+    px = reloaded.load()
+    # Every grid column should be solid red along its length. Pick a
+    # representative cell-edge column (x=4) and assert at least one
+    # pixel on it is red — the line might be 1-px wide so we don't
+    # demand the whole column, just evidence the line was drawn.
+    red_on_x4 = any(px[4, y][:3] == (255, 0, 0) for y in range(reloaded.size[1]))
+    assert red_on_x4, "expected at least one red pixel along the x=4 cell edge"
+    # And the *interior* of a cell (x=2, y=2) must NOT be red — that
+    # would mean the bake clobbered the image, not just the boundaries.
+    interior = px[2, 2][:3]
+    assert interior != (255, 0, 0), f"interior pixel was unexpectedly red: {interior}"
+
+
+def test_png_upscale_grid_off_is_identical_to_baseline(tmp_path: Path, checker_8):
+    """Default ``grid=False`` must yield byte-identical output to the
+    pre-grid behaviour — confirms the new kwarg doesn't accidentally
+    perturb the existing export path."""
+    baseline = tmp_path / "baseline.png"
+    with_kwarg = tmp_path / "explicit_off.png"
+    png.write_upscaled(checker_8, baseline, scale=4)
+    png.write_upscaled(checker_8, with_kwarg, scale=4, grid=False)
+    assert baseline.read_bytes() == with_kwarg.read_bytes()
+
+
 # ----- GIF exporters ----------------------------------------------------------
 
 
@@ -116,6 +151,34 @@ def test_svg_run_length_grouping_shrinks_solid_image(tmp_path: Path, solid_red_1
     # A 16x16 solid image with horizontal run grouping should produce
     # exactly one <rect> per row (16 rects), not 256.
     assert text.count("<rect") == 16
+
+
+def test_svg_with_grid_emits_line_elements(tmp_path: Path, checker_8):
+    """Grid bake-in for SVG: every cell boundary becomes one ``<line>``.
+
+    An 8×8 image has 9 vertical boundaries (x=0..8) and 9 horizontal
+    boundaries (y=0..8), so we expect exactly 18 lines. The colour and
+    opacity are rendered as ``stroke="rgb(r,g,b)"`` + ``stroke-opacity``
+    so we can grep for both.
+    """
+    out = tmp_path / "with_grid.svg"
+    svg.write(
+        checker_8, out, scale=8, grid=True, grid_color=(10, 20, 30, 128)
+    )
+    text = out.read_text()
+    # 9 vertical + 9 horizontal = 18.
+    assert text.count("<line ") == 18
+    assert 'stroke="rgb(10,20,30)"' in text
+    # 128/255 ≈ 0.502 — we format to 3 decimal places in the writer.
+    assert 'stroke-opacity="0.502"' in text
+
+
+def test_svg_without_grid_is_unchanged(tmp_path: Path, checker_8):
+    """Default ``grid=False`` must produce no ``<line>`` elements —
+    confirms the new kwarg leaves the existing rect-only output alone."""
+    baseline = tmp_path / "no_grid.svg"
+    svg.write(checker_8, baseline, scale=8)
+    assert "<line " not in baseline.read_text()
 
 
 # ----- Palette exporters ------------------------------------------------------

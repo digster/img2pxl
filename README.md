@@ -74,6 +74,18 @@ buttons (in addition to the File menu and the Ctrl+O / Ctrl+E shortcuts).
 The Export dialog lets you pick the output folder and tick every format
 you want written in a single pass.
 
+The toolbar also has a **Pixel grid** toggle (Ctrl+G, mirrored under the
+new View menu) that overlays a 1-pixel-wide grid on the preview pane,
+aligned to the true-pixel boundaries of the downscaled image. The
+toggle's dropdown arrow opens a small popup with a colour picker and
+opacity slider so the grid stays visible over both dark and light art.
+The same controls live under View ▸ Pixel grid / Grid color / Opacity
+and the two menus stay in lockstep. The grid is view-only by default,
+but the Export dialog has an **Include grid overlay** checkbox that
+bakes the grid (using the same colour + opacity) into the upscaled-PNG
+and SVG outputs; the true-resolution sprite, native Aseprite, plain
+GIF, palette, and animated formats stay grid-free.
+
 ## Quick start
 
 ```bash

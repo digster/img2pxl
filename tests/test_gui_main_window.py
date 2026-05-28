@@ -48,6 +48,79 @@ def test_toolbar_has_open_and_export_actions(qtbot):
     assert win.export_action.isEnabled() is False
     assert win.open_action.isEnabled() is True
 
+
+# ----- Pixel-grid overlay -----------------------------------------------------
+
+
+def test_grid_action_exists_and_starts_off(qtbot):
+    """The grid action must be checkable, off by default, and bound to
+    Ctrl+G. Two opacity sliders must be registered (one for the View
+    menu, one for the toolbar popup) — proving the QWidgetAction-twin
+    construction wired both menus."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+
+    assert win.grid_action.isCheckable()
+    assert win.grid_action.isChecked() is False
+    # Qt normalises the shortcut to "Ctrl+G" on all platforms (Cmd+G on
+    # macOS still surfaces as Ctrl+G in QKeySequence's text form).
+    assert win.grid_action.shortcut().toString() == "Ctrl+G"
+    # Two registered sliders confirms both menus were built; the cross-
+    # menu sync logic depends on this list being populated.
+    assert len(win._opacity_sliders) == 2
+
+    win.controller.shutdown()
+
+
+def test_grid_state_after_result_with_upscale(qtbot):
+    """Emitting a result whose ``display`` is 4× ``true_resolution``
+    must push cell_size=4 to the scene; toggling the action then flips
+    the visibility flag. We reach into the underscored scene state
+    deliberately — matches the pragmatic style of test_palette_editor.py.
+    """
+    win = MainWindow()
+    qtbot.addWidget(win)
+
+    # Build a fake PipelineResult — the slots only touch the two image
+    # fields, so SimpleNamespace is enough (matches _fake_result above).
+    true_img = Image.new("RGB", (8, 8), (255, 0, 0))
+    display_img = true_img.resize((32, 32), Image.Resampling.NEAREST)
+    win.controller.result_ready.emit(SimpleNamespace(
+        true_resolution=true_img,
+        display=display_img,
+        elapsed_ms=0.0,
+        color_count=1,
+    ))
+
+    # display.width // true_res.width = 32 // 8 = 4.
+    assert win.preview._right_scene._cell_size == 4
+    # Action starts unchecked; flipping it must propagate to the scene.
+    assert win.preview._right_scene._visible is False
+    win.grid_action.setChecked(True)
+    assert win.preview._right_scene._visible is True
+
+    win.controller.shutdown()
+
+
+def test_opacity_sliders_stay_in_lockstep(qtbot):
+    """Dragging either slider must update the other and the scene's
+    stored alpha — verifies the cross-menu sync via blockSignals."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+
+    # Both sliders exist and start at the default opacity.
+    assert win._opacity_sliders[0].value() == win._grid_opacity
+    assert win._opacity_sliders[1].value() == win._grid_opacity
+
+    # Drive the first slider; the second must echo without bouncing
+    # back through the slot (an infinite loop would hang qtbot).
+    win._opacity_sliders[0].setValue(200)
+    assert win._opacity_sliders[1].value() == 200
+    assert win._grid_opacity == 200
+    assert win.preview._right_scene._alpha == 200
+
+    win.controller.shutdown()
+
     win.controller.shutdown()
 
 
