@@ -49,7 +49,12 @@ if [[ "${IMG2PXL_UNIVERSAL:-0}" == "1" ]]; then
 fi
 
 # ---- Freeze ----
-uv run pyinstaller --noconfirm "${PYI_EXTRA[@]}" packaging/img2pxl.spec
+# The `${arr[@]+"${arr[@]}"}` dance expands to the array's elements when set
+# and to nothing when empty. Necessary because Apple ships bash 3.2, which
+# under `set -u` treats `"${arr[@]}"` on an empty array as unbound. Do not
+# "simplify" this back to a plain `"${PYI_EXTRA[@]}"` — it breaks on stock
+# macOS bash.
+uv run pyinstaller --noconfirm ${PYI_EXTRA[@]+"${PYI_EXTRA[@]}"} packaging/img2pxl.spec
 
 if [[ ! -d dist/img2pxl.app ]]; then
     echo "error: PyInstaller did not produce dist/img2pxl.app" >&2
